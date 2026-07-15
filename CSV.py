@@ -23,9 +23,10 @@ import sys
 import subprocess
 import threading
 import urllib.request
+import datetime
 from typing import Dict, List, Optional, Set
 
-VERSION    = "1.0.0"
+VERSION    = "1.1.0"
 UPDATE_URL = "https://raw.githubusercontent.com/mhedeon/CSV/master/CSV.py"
 
 # ── Palette ────────────────────────────────────────────────────────────────────
@@ -75,7 +76,55 @@ _PRESET_CAMPAIGN_SUMMARY = {
     },
 }
 
-PRESETS = [_PRESET_CAMPAIGN_SUMMARY]
+
+MERGE_HEADERS = [
+    "date", "campaign", "period",
+    "Impressions", "Clicks", "Spend", "Sales", "Orders",
+    "CTR", "CVR", "CPC", "ACOS",
+]
+
+_PRESET_MERGE = {
+    "label": "Merge",
+    "is_merge": True,
+    "cols": [
+        ("Start Date",  "Start Date"),
+        ("End Date",    "End Date"),
+        ("Campaign",    "Campaign"),
+        ("Impressions", "Impressions"),
+        ("Clicks",      "Clicks"),
+        ("Spend",       "Spend"),
+        ("Sales",       "Sales"),
+        ("Orders",      "Orders"),
+        ("CTR",         "CTR"),
+        ("CVR",         "CVR"),
+        ("CPC",         "CPC"),
+        ("ACOS",        "ACOS"),
+    ],
+    "group_by": None,
+    "col_fallbacks": {
+        "Campaign":   ["Campaign Name"],
+        "Sales":      ["7 Day Total Sales"],
+        "Orders":     ["7 Day Total Orders (#)"],
+        "CTR":        ["Click-Thru Rate (CTR)", "Click-through rate (CTR)"],
+        "CPC":        ["Cost Per Click (CPC)"],
+        "ACOS":       ["Total Advertising Cost of Sales (ACOS)"],
+        "Start Date": ["Date"],
+        "End Date":   ["Date"],
+    },
+}
+
+PRESETS = [_PRESET_CAMPAIGN_SUMMARY, _PRESET_MERGE]
+
+
+def _make_period(start: str, end: str) -> str:
+    s, e = start.strip(), end.strip()
+    if not s and not e:
+        return ""
+    if s == e or not e:
+        return s
+    if not s:
+        return e
+    return f"{s} - {e}"
 
 
 def _cvr(orders_str: str, clicks_str: str) -> str:
@@ -272,6 +321,8 @@ class CSVViewer(tk.Tk):
         self._sort_asc: bool = True
         self._active_preset: Optional[Dict] = None
         self._col_filters: Dict[int, Set[str]] = {}
+        self._buffer: List[List[str]] = []
+        self._buffer_view: bool = False
 
         self._build_styles()
         self._build_ui()
@@ -350,6 +401,7 @@ class CSVViewer(tk.Tk):
         # Toolbar
         toolbar = ttk.Frame(self, padding=(16, 8, 16, 4))
         toolbar.pack(fill="x", side="top")
+        self._toolbar_frame = toolbar
 
         self._search_var = tk.StringVar()
 
@@ -386,6 +438,26 @@ class CSVViewer(tk.Tk):
         self._file_label = tk.Label(toolbar, textvariable=self._file_var,
                                      bg=BG, fg=TEXT_DIM, font=FONT_UI)
         self._file_label.pack(side="left", padx=(16, 0))
+
+        # Merge bar (hidden until Merge preset is active)
+        self._buf_bar = tk.Frame(self, bg=SURFACE)
+        self._buf_count_var = tk.StringVar(value="0 rows")
+
+        tk.Label(self._buf_bar, text="Merge:", bg=SURFACE, fg=TEXT_DIM,
+                 font=FONT_UI).pack(side="left", padx=(16, 4), pady=6)
+        tk.Label(self._buf_bar, textvariable=self._buf_count_var,
+                 bg=SURFACE, fg=ACCENT, font=FONT_BOLD).pack(side="left", pady=6)
+
+        ttk.Button(self._buf_bar, text="Add to Merge", style="Accent.TButton",
+                   command=self._append_to_buffer).pack(side="left", padx=(16, 4), pady=6)
+        self._buf_view_btn = ttk.Button(self._buf_bar, text="View Merge",
+                                         style="Ghost.TButton",
+                                         command=self._toggle_buffer_view)
+        self._buf_view_btn.pack(side="left", padx=(0, 4), pady=6)
+        ttk.Button(self._buf_bar, text="Clear", style="Ghost.TButton",
+                   command=self._clear_buffer).pack(side="left", padx=(0, 4), pady=6)
+        ttk.Button(self._buf_bar, text="⬇  Export Merge", style="Ghost.TButton",
+                   command=self._export_buffer).pack(side="left", pady=6)
 
         # Table
         table_frame = ttk.Frame(self, padding=(16, 0, 16, 0))
@@ -491,6 +563,9 @@ class CSVViewer(tk.Tk):
         self._col_filters.clear()
         self._toggle_filters_btn()
         self._clear_search()
+        if self._buffer_view:
+            self._buffer_view = False
+            self._buf_view_btn.configure(text="View Merge", style="Ghost.TButton")
         self._build_table()
         self._apply_filter()
         self._hint.place_forget()
@@ -547,6 +622,13 @@ class CSVViewer(tk.Tk):
         self._sort_asc = True
         self._col_filters.clear()
         self._toggle_filters_btn()
+        if preset.get("is_merge"):
+            self._buffer_view = False
+            self._buf_view_btn.configure(text="View Merge", style="Ghost.TButton")
+            self._buf_bar.pack(fill="x", side="top", after=self._toolbar_frame)
+        else:
+            self._buffer_view = False
+            self._buf_bar.pack_forget()
         if self._headers:
             self._build_table()
             self._apply_filter()
@@ -558,6 +640,8 @@ class CSVViewer(tk.Tk):
         self._sort_asc = True
         self._col_filters.clear()
         self._toggle_filters_btn()
+        self._buffer_view = False
+        self._buf_bar.pack_forget()
         if self._headers:
             self._build_table()
             self._apply_filter()
@@ -602,7 +686,7 @@ class CSVViewer(tk.Tk):
 
     # ── Autofilter ─────────────────────────────────────────────────────────────
     def _open_col_filter(self, col_idx: int):
-        if not self._headers:
+        if self._buffer_view or not self._headers:
             return
         if self._active_preset:
             specs = self._resolve_preset(self._active_preset)
@@ -651,7 +735,7 @@ class CSVViewer(tk.Tk):
         self._sort_by(col_idx)
 
     def _update_heading_indicators(self):
-        if not self._headers:
+        if self._buffer_view or not self._headers:
             return
         current_cols = set(self._tree["columns"])
         if not current_cols:
@@ -673,7 +757,9 @@ class CSVViewer(tk.Tk):
     # ── Table ──────────────────────────────────────────────────────────────────
     def _build_table(self):
         self._tree.delete(*self._tree.get_children())
-        if self._active_preset:
+        if self._buffer_view:
+            headers = MERGE_HEADERS
+        elif self._active_preset:
             specs = self._resolve_preset(self._active_preset)
             headers = [d for d, _ in specs]
         else:
@@ -687,6 +773,8 @@ class CSVViewer(tk.Tk):
                               minwidth=70, stretch=False)
 
     def _apply_filter(self):
+        if self._buffer_view:
+            return
         raw = self._search_var.get().strip().lower()
         q = "" if raw in ("", self._ph.lower()) else raw
         filtered = (
@@ -722,6 +810,10 @@ class CSVViewer(tk.Tk):
 
     def _refresh_tree(self):
         self._tree.delete(*self._tree.get_children())
+
+        if self._buffer_view:
+            self._refresh_buffer_tree()
+            return
 
         if self._active_preset:
             self._refresh_preset_tree()
@@ -823,6 +915,152 @@ class CSVViewer(tk.Tk):
 
         self._filtered.sort(key=key, reverse=not self._sort_asc)
         self._refresh_tree()
+
+    # ── Buffer ─────────────────────────────────────────────────────────────────
+    def _is_merge_file(self) -> bool:
+        if len(self._headers) != len(MERGE_HEADERS):
+            return False
+        return all(a.strip().lower() == b.lower()
+                   for a, b in zip(self._headers, MERGE_HEADERS))
+
+    def _append_to_buffer(self):
+        if not self._filtered:
+            messagebox.showinfo("Merge", "No data to add. Load and filter a file first.")
+            return
+
+        try:
+            file_date = datetime.datetime.fromtimestamp(
+                os.path.getmtime(self._filepath)).strftime("%Y-%m-%d")
+        except Exception:
+            file_date = ""
+
+        # Build the list of new rows to add
+        if self._is_merge_file():
+            n = len(MERGE_HEADERS)
+            new_rows = [(list(row) + [""] * n)[:n] for row in self._filtered]
+        else:
+            specs = self._resolve_preset(_PRESET_MERGE)
+            # specs indices: 0=Start Date, 1=End Date, 2=Campaign, 3=Impressions,
+            #                4=Clicks, 5=Spend, 6=Sales, 7=Orders, 8=CTR,
+            #                9=CVR, 10=CPC, 11=ACOS
+            view_rows = self._make_view_rows(self._filtered, specs)
+            new_rows = []
+            for vrow in view_rows:
+                def v(i, _r=vrow): return _r[i] if i < len(_r) else ""
+                new_rows.append([
+                    file_date,
+                    v(2),
+                    _make_period(v(0), v(1)),
+                    v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10), v(11),
+                ])
+
+        # Align new rows into the buffer grouped by campaign (index 1)
+        new_by_campaign: Dict[str, list] = {}
+        new_order: List[str] = []
+        for row in new_rows:
+            c = row[1]
+            if c not in new_by_campaign:
+                new_by_campaign[c] = []
+                new_order.append(c)
+            new_by_campaign[c].append(row)
+
+        existing_by_campaign: Dict[str, list] = {}
+        existing_order: List[str] = []
+        for row in self._buffer:
+            c = row[1]
+            if c not in existing_by_campaign:
+                existing_by_campaign[c] = []
+                existing_order.append(c)
+            existing_by_campaign[c].append(row)
+
+        result = []
+        for c in existing_order:
+            result.extend(existing_by_campaign[c])
+            if c in new_by_campaign:
+                result.extend(new_by_campaign[c])
+        for c in new_order:
+            if c not in existing_by_campaign:
+                result.extend(new_by_campaign[c])
+
+        # Drop rows with no campaign name
+        result = [r for r in result if r[1].strip()]
+        self._buffer = result
+
+        added = len(new_rows)
+        self._buf_count_var.set(f"{len(self._buffer)} rows")
+        messagebox.showinfo("Merge",
+            f"Added {added} row{'s' if added != 1 else ''} to merge.\n"
+            f"Total: {len(self._buffer)} rows.")
+
+    def _toggle_buffer_view(self):
+        self._buffer_view = not self._buffer_view
+        if self._buffer_view:
+            self._buf_view_btn.configure(text="View Current", style="Active.TButton")
+        else:
+            self._buf_view_btn.configure(text="View Merge",  style="Ghost.TButton")
+        self._build_table()
+        if self._buffer_view:
+            self._refresh_buffer_tree()
+        else:
+            self._apply_filter()
+
+    def _refresh_buffer_tree(self):
+        n = len(MERGE_HEADERS)
+        self._tree.tag_configure("even",      background=ROW_EVEN)
+        self._tree.tag_configure("odd",       background=ROW_ODD)
+        self._tree.tag_configure("separator", background=BG)
+
+        idx = 0
+        last_campaign = None
+        for row in self._buffer:
+            campaign = row[1]
+            if last_campaign is not None and campaign != last_campaign:
+                self._tree.insert("", "end", values=[""] * n, tags=("separator",))
+            padded = [f"  {v}" for v in (list(row) + [""] * n)[:n]]
+            tag = "even" if idx % 2 == 0 else "odd"
+            self._tree.insert("", "end", values=padded, tags=(tag,))
+            last_campaign = campaign
+            idx += 1
+
+        total = len(self._buffer)
+        self._rows_var.set(f"Rows: {total}")
+        self._cols_var.set(f"Cols: {n}  ·  merge")
+        self._status_var.set(f"{total} row{'s' if total != 1 else ''} in merge")
+
+    def _clear_buffer(self):
+        if self._buffer and not messagebox.askyesno(
+                "Clear Merge", f"Remove all {len(self._buffer)} rows from the merge?"):
+            return
+        self._buffer.clear()
+        self._buf_count_var.set("0 rows")
+        if self._buffer_view:
+            self._refresh_buffer_tree()
+
+    def _export_buffer(self):
+        if not self._buffer:
+            messagebox.showinfo("Export Merge", "Buffer is empty.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            title="Export Merge")
+        if not path:
+            return
+        try:
+            rows_with_separators = [MERGE_HEADERS]
+            last_campaign = None
+            empty = [""] * len(MERGE_HEADERS)
+            for row in self._buffer:
+                if last_campaign is not None and row[1] != last_campaign:
+                    rows_with_separators.append(empty)
+                rows_with_separators.append(row)
+                last_campaign = row[1]
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                csv.writer(f).writerows(rows_with_separators)
+            messagebox.showinfo("Exported",
+                f"Saved {len(self._buffer)} rows to:\n{path}")
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc))
 
     def _show_about(self):
         win = tk.Toplevel(self)
