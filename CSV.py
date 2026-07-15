@@ -26,7 +26,7 @@ import urllib.request
 from typing import Dict, List, Optional, Set
 
 VERSION    = "1.0.0"
-UPDATE_URL = ""  # Set to the raw URL of CSV.py (e.g. GitHub raw link)
+UPDATE_URL = "https://raw.githubusercontent.com/mhedeon/CSV/master/CSV.py"
 
 # ── Palette ────────────────────────────────────────────────────────────────────
 BG          = "#1e1e2e"
